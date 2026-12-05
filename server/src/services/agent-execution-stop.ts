@@ -1,21 +1,22 @@
 import { readProcessStartedAt } from "./hot-restart.js";
 import { runUsedConversationAdapter } from "./conversation-continuation.js";
-import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
-import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { hasWorkspaceRestoreFailure, WORKSPACE_RESTORE_FAILURE_CODES } from "@paperclipai/shared";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
+import { LEGACY_WORKSPACE_RECOVERY_KEY, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
 
 async function hasLegacyPreDispatchWaitProof(db: Db, run: typeof heartbeatRuns.$inferSelect) {
   const recovery = run.resultJson?.executionRecovery as Record<string, unknown> | undefined;
   const code = run.errorCode;
-  if (!code || recovery?.providerWorkStarted !== false || hasWorkspaceRestoreFailure(run.resultJson)) return false;
+  if (!code || recovery?.providerWorkStarted !== false) return null;
   const connectionWait = recovery.kind === "ai_connection_wait" &&
     ["provider_limit_wait", "ai_connection_busy", "ai_connection_pool_exhausted"].includes(code);
   const workspaceWait = recovery.kind === "workspace_wait" && code === "workspace_busy";
-  if (!connectionWait && !workspaceWait) return false;
+  if (!connectionWait && !workspaceWait) return null;
 
   const [verified] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
@@ -26,6 +27,19 @@ async function hasLegacyPreDispatchWaitProof(db: Db, run: typeof heartbeatRuns.$
     isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.nativeSessionId), isNull(heartbeatRuns.sessionIdAfter),
     sql`${heartbeatRuns.resultJson}->'executionRecovery'->>'kind' = ${recovery.kind}`,
     sql`${heartbeatRuns.resultJson}->'executionRecovery'->'providerWorkStarted' = 'false'::jsonb`,
+    notInArray(sql<string>`coalesce(${heartbeatRuns.resultJson}->>'workspaceRestoreFailure', '')`,
+      [...WORKSPACE_RESTORE_FAILURE_CODES]),
+    sql`coalesce(${heartbeatRuns.resultJson}->${LEGACY_WORKSPACE_RECOVERY_KEY}::text->>'schema', '')
+      <> ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}`,
+    sql`not exists (select 1 from ${environmentLeases}
+      where ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
+        and (${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
+          or ${environmentLeases.metadata}->>'agentId' = ${heartbeatRuns.agentId}::text)
+        and ((${environmentLeases.releasedAt} is null
+          and (${environmentLeases.status} <> 'retained' or ${environmentLeases.cleanupStatus} is distinct from 'success'))
+          or ${environmentLeases.status} = 'pending_cleanup'
+          or ${environmentLeases.cleanupStatus} = 'failed'
+          or coalesce(${environmentLeases.provider}, '') not in ('', 'local')))`,
     sql`not exists (select 1 from ${nativeRunFinalizations}
       where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId}
         and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id})`,
@@ -84,11 +98,18 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
     if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
         !await hasNativeLocalProcessStop(db, run.companyId, run.id) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
-    if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
-        (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
-        !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
-        !await hasLegacyPreDispatchWaitProof(db, run) &&
-        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
+    if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId) {
+      const waitProof = await hasLegacyPreDispatchWaitProof(db, run);
+      if (waitProof !== null) {
+        // Contradictory evidence cannot fall through to a weaker stop proof.
+        if (!waitProof) return false;
+        continue;
+      }
+      if (hasWorkspaceRestoreFailure(run.resultJson)) return false;
+      if ((run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
+          !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
+          !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return false;
+    }
   }
   // Release an expired owner only after its cancelled execution has stop proof.
   for (const coordinator of abandoned) {
